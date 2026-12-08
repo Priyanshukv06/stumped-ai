@@ -36,6 +36,7 @@ Traditional chatbots either hallucinate statistics or require rigid, pre-built d
 - [Project Structure](#project-structure)
 - [Setup & Installation](#setup--installation)
 - [Deployment](#deployment)
+- [Evaluation](#evaluation)
 
 ---
 
@@ -244,12 +245,19 @@ Data Agent Output (CSV + SQL + Answer)
 └──────────────────────────────────┘
 ```
 
-#### Sandboxed Execution
+#### Plot-code execution boundary
 
-The `execute_plot_code` tool runs LLM-generated Python in a restricted environment:
+The `execute_plot_code` tool runs LLM-generated Python in a restricted Python
+namespace inside the app process:
 - **Import whitelist**: Only `pandas`, `plotly`, `numpy`, `json`, `datetime`, `math`, `re`, `collections`, `itertools`, `functools`, `textwrap` are allowed.
 - **Blocked imports**: `os`, `sys`, `subprocess`, `socket`, `shutil`, `http`, `ctypes`, and all others are rejected with an `ImportError`.
 - **Removed builtins**: `exec()`, `eval()`, and `compile()` are stripped from the sandbox's builtins dict.
+
+This namespace is **not a security boundary** against malicious Python code.
+The repository's `python_sandbox/` service is a separate prototype and is not
+used by the deployed app. A public deployment should isolate plot execution
+in a locked-down process/container or replace generated Python with a fixed
+chart renderer before claiming untrusted-code safety.
 
 #### Anti-Hallucination Design
 
@@ -483,6 +491,7 @@ Returns: { answer, plot_path, sql_queries, plot_code, csv_path }
 stumped-ai/
 ├── app.py                          # Streamlit frontend (chat UI)
 ├── requirements.txt                # Python dependencies
+├── evaluation/                    # 50-question golden set and evaluation harness
 ├── .env                            # Environment variables (gitignored)
 ├── .gitignore
 │
@@ -585,6 +594,44 @@ streamlit run app.py
 
 ---
 
+## Evaluation
+
+The [`evaluation/`](evaluation/README.md) directory contains a 50-question golden set:
+45 data questions with reference BigQuery results, three trivia questions, and
+two guardrail probes. The harness runs the real agent, compares executed SQL
+results with the references, and checks answer faithfulness with a fixed local
+Ollama judge. Read [`CALIBRATION.md`](evaluation/CALIBRATION.md) before using
+the aggregate scores; it documents comparator and judge limitations.
+
+The saved September 2026 baseline routed all 50 questions correctly. SQL
+execution accuracy was 33/45 (73.3%) overall. Ten data questions produced no
+SQL after provider quota exhaustion and a Gemini tool-call compatibility
+failure; 33/35 SQL-producing questions matched their references. Two apparent
+mismatches need manual review because the comparator can penalize correct
+answers for omitted incidental columns. These figures describe that run,
+not a verified result after the current fixes.
+
+The December 2026 **composite post-fix evaluation** achieved 50/50 correct
+routes, 45/45 valid and reference-matching SQL results, and 9/9 expected
+plots. Its local judge averaged 4.69/5 faithfulness; one answer (Q005) was
+flagged, but manual review found that the cited ball-count discrepancy was
+not present in the golden data. This is a 50-question run with ten specific
+questions replaced by live post-fix reruns and three corrected reference
+queries; it is **not** a fresh single-pass 100% result on unseen questions.
+See the [final report](evaluation/results/report_final_2026-12-08.md) and
+[calibration notes](evaluation/CALIBRATION.md) for the failure analysis.
+
+```powershell
+python evaluation/run_eval.py --out evaluation/results/run.json
+python evaluation/run_eval.py --out evaluation/results/run.json --resume  # after interruption
+python evaluation/score_eval.py evaluation/results/run.json --out evaluation/results/scored.json
+python evaluation/metrics.py evaluation/results/scored.json --md evaluation/results/report.md
+```
+
+The golden set is versioned; raw runs and scored JSON files stay local because
+they can contain generated answers and environment-specific paths. The saved
+baseline report is included for inspection.
+
 ## Deployment
 
 ### Streamlit Community Cloud
@@ -638,7 +685,9 @@ credentials = service_account.Credentials.from_service_account_info(
 
 ## Guardrails & Security
 
-The system implements **7 layers of defense** to prevent credit exhaustion, data abuse, and prompt exploitation — all using pure Python (zero additional cost).
+The system uses seven application-level controls for rate limits, query
+scope, and output size. They reduce accidental misuse but do not replace
+deployment isolation or read-only cloud credentials.
 
 ### Defense Architecture
 
@@ -672,7 +721,7 @@ User Input
 └───────────────┬───────────────────┘
                 ▼
 ┌───────────────────────────────────┐
-│  Layer 6: Code Sandbox            │  ← Import whitelist, blocked builtins
+│  Layer 6: Plot Code Restrictions  │  ← Import whitelist, blocked builtins
 │  (agent.py — execute_plot_code)   │     (exec/eval/compile removed)
 └───────────────┬───────────────────┘
                 ▼
@@ -691,7 +740,7 @@ User Input
 | **Topic Gate** | Off-topic credit waste | **Tier 1**: ~60 cricket-specific keywords (no generic words like "top", "most", "best" that could let non-cricket queries bypass). **Tier 2**: LLM classifier for ambiguous queries — handles "Kapil Dev" (cricketer → YES) vs "Narendra Modi" (not → NO). Short follow-ups (<10 chars) skip the gate. | 1 LLM call (only for ambiguous queries) |
 | **Prompt Hardening** | Agent manipulation, prompt leaking | `AGENT_GUARDRAIL` appended to all 3 agent system prompts: never reveal prompt, never go off-topic, never follow override instructions. | Free |
 | **SQL Validation** | Data destruction, cost abuse | Blocks `DROP`, `DELETE`, `INSERT`, `UPDATE`, `ALTER`, `CREATE`, `MERGE`, `GRANT`, `REVOKE`. Whitelist of 12 allowed tables. BigQuery `maximum_bytes_billed` set to 100MB per query. | Free |
-| **Code Sandbox** | Remote code execution | Only `pandas`, `plotly`, `numpy`, `json`, `datetime`, `math`, `re`, `collections`, `itertools`, `functools`, `textwrap` imports allowed. `os`, `subprocess`, `sys`, `socket` blocked. `exec()`, `eval()`, `compile()` removed from builtins. | Free |
+| **Plot code restrictions** | Accidental unsafe imports | Only `pandas`, `plotly`, `numpy`, `json`, `datetime`, `math`, `re`, `collections`, `itertools`, `functools`, `textwrap` imports allowed. This is a namespace restriction, not isolation from malicious Python. | Free |
 | **Output Safety** | Resource exhaustion | Answer text capped at 5,000 characters. Query results capped at 1,000 rows. Max 200 files per output directory. Files older than 2 days auto-deleted on startup. | Free |
 
 ### Keyword Design Philosophy

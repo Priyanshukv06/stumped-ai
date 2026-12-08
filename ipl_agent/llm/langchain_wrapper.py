@@ -53,17 +53,33 @@ def _langchain_to_openai(messages: List[BaseMessage]) -> list[dict]:
             # Handle tool calls in the message history
             if msg.tool_calls:
                 entry["content"] = msg.content if msg.content else None
-                entry["tool_calls"] = [
-                    {
-                        "id": tc.get("id", f"call_{i}"),
+                # Gemini 3 requires each function call's "thought signature" to be
+                # echoed back verbatim on the next turn, or it hard-rejects the
+                # whole request with a 400 (Gemini 2.5 degrades gracefully instead;
+                # Gemini 3 does not). This is a well-documented OpenAI-compatibility
+                # gap: https://discuss.ai.google.dev/t/openai-api-compatibility-broken-due-to-thought-signature-on-gemini-3-pro-preview/109823
+                # We stash it in additional_kwargs when the message is first built
+                # (see _openai_msg_to_langchain) and restore it here so multi-turn
+                # tool-calling loops against Gemini 3.x models don't fail after the
+                # first tool call. Providers other than Gemini simply ignore the
+                # unrecognized extra_content field.
+                thought_signatures = msg.additional_kwargs.get("thought_signatures", {})
+                tool_calls = []
+                for i, tc in enumerate(msg.tool_calls):
+                    tc_id = tc.get("id", f"call_{i}")
+                    call_dict: dict[str, Any] = {
+                        "id": tc_id,
                         "type": "function",
                         "function": {
                             "name": tc["name"],
                             "arguments": json.dumps(tc["args"])
                         }
                     }
-                    for i, tc in enumerate(msg.tool_calls)
-                ]
+                    signature = thought_signatures.get(tc_id)
+                    if signature:
+                        call_dict["extra_content"] = {"google": {"thought_signature": signature}}
+                    tool_calls.append(call_dict)
+                entry["tool_calls"] = tool_calls
             else:
                 entry["content"] = msg.content or ""
             result.append(entry)
@@ -82,6 +98,21 @@ def _langchain_to_openai(messages: List[BaseMessage]) -> list[dict]:
     return result
 
 
+def _extract_thought_signature(tc) -> Optional[str]:
+    """Pulls Gemini's thought_signature out of a tool call object, if present.
+    The OpenAI SDK's typed models pass unrecognized provider fields through via
+    model_extra (Pydantic v2) rather than as a named attribute, so this checks
+    a couple of the shapes providers have been observed to send it in."""
+    extra = getattr(tc, "model_extra", None) or {}
+    extra_content = extra.get("extra_content") or getattr(tc, "extra_content", None)
+    if isinstance(extra_content, dict):
+        google = extra_content.get("google") or {}
+        signature = google.get("thought_signature")
+        if signature:
+            return signature
+    return None
+
+
 def _openai_msg_to_langchain(msg) -> AIMessage:
     """Convert an OpenAI ChatCompletionMessage to a LangChain AIMessage."""
     content = msg.content or ""
@@ -89,6 +120,7 @@ def _openai_msg_to_langchain(msg) -> AIMessage:
     content = strip_reasoning(content)
 
     tool_calls = []
+    thought_signatures = {}
     if hasattr(msg, "tool_calls") and msg.tool_calls:
         for tc in msg.tool_calls:
             try:
@@ -101,8 +133,12 @@ def _openai_msg_to_langchain(msg) -> AIMessage:
                 "id": tc.id,
                 "type": "tool_call",
             })
+            signature = _extract_thought_signature(tc)
+            if signature:
+                thought_signatures[tc.id] = signature
 
-    return AIMessage(content=content, tool_calls=tool_calls)
+    additional_kwargs = {"thought_signatures": thought_signatures} if thought_signatures else {}
+    return AIMessage(content=content, tool_calls=tool_calls, additional_kwargs=additional_kwargs)
 
 
 # ---------------------------------------------------------------------------

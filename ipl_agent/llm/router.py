@@ -267,7 +267,11 @@ class RoutedLLMBackend:
                     kind = classify_error(exc)
                     rotated = self._rotate_if_key_specific(
                         candidate.provider, kind, key_pass, key_count)
-                    seconds = 0.0 if rotated else self.health.penalise(
+                    # A 5xx response can be specific to one model (Gemini
+                    # returns 503 for a temporarily overloaded model). Try
+                    # the next model on the same provider before cooling the
+                    # entire provider and skipping all its alternatives.
+                    seconds = 0.0 if rotated or kind == SERVER_ERROR else self.health.penalise(
                         candidate.provider, kind, parse_retry_after(exc))
                     self.last_attempts.append(_Attempt(
                         candidate, kind, str(exc)[:200],
@@ -296,6 +300,10 @@ class RoutedLLMBackend:
             api_key=keys[self._index[provider] % len(keys)],
             base_url=BASE_URLS[provider],
             timeout=settings.LLM_TIMEOUT_SECONDS,
+            # The router handles key rotation and provider failover itself.
+            # SDK retries can hold a rate-limited key for many seconds before
+            # the router sees the 429 and switches to another key.
+            max_retries=0,
         )
 
     async def _call_raw(

@@ -14,3 +14,5 @@ plots/
 # Secrets
 service-account/
 *.json
+!evaluation/golden_dataset.json
+evaluation/results/*.json
