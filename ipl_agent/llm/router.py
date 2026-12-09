@@ -103,6 +103,34 @@ def strip_reasoning(text: str) -> str:
     return cleaned.strip()
 
 
+def _gemini_history(messages: list[dict]) -> list[dict]:
+    """Adapt tool history from other providers for Gemini without mutating it.
+
+    Gemini 3 requires a thought signature on historical function calls. A
+    call produced by another provider has no signature, so use Google's
+    documented transfer-history sentinel only for those calls.
+    https://docs.cloud.google.com/gemini/platform/models/capabilities/thinking/thought-signatures
+    """
+    adapted = []
+    for message in messages:
+        calls = message.get("tool_calls") if message.get("role") == "assistant" else None
+        if not calls:
+            adapted.append(message)
+            continue
+        updated = []
+        for call in calls:
+            copy = dict(call)
+            extra = dict(copy.get("extra_content") or {})
+            google = dict(extra.get("google") or {})
+            if not google.get("thought_signature"):
+                google["thought_signature"] = "skip_thought_signature_validator"
+            extra["google"] = google
+            copy["extra_content"] = extra
+            updated.append(copy)
+        adapted.append({**message, "tool_calls": updated})
+    return adapted
+
+
 # ---------------------------------------------------------------------------
 # Provider health
 # ---------------------------------------------------------------------------
@@ -318,7 +346,7 @@ class RoutedLLMBackend:
         client = self._client(model.provider)
         kwargs = dict(
             model=model.id,
-            messages=messages,
+            messages=_gemini_history(messages) if model.provider == "gemini" else messages,
             max_tokens=max_tokens,
             temperature=temperature,
             top_p=settings.TOP_P,

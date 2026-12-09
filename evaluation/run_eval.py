@@ -23,17 +23,9 @@ import json
 import os
 import sys
 import time
-import webbrowser
-
-# ── Suppress browser auto-opening for eval runs ──
-# execute_plot_code (in ipl_agent/agent.py) unconditionally calls webbrowser.open()
-# on every successful plot. Running the full golden set would pop ~40+ browser tabs.
-# This is an eval-harness-only concern, so we neutralize it here rather than adding
-# an env-var branch to the production tool code.
-webbrowser.open = lambda *args, **kwargs: False
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-from ipl_agent.agent import run_agent  # noqa: E402  (must come after the webbrowser patch)
+from ipl_agent.agent import run_agent  # noqa: E402
 
 EVAL_DIR = os.path.dirname(__file__)
 DATASET_PATH = os.path.join(EVAL_DIR, "golden_dataset.json")
@@ -72,6 +64,7 @@ def run_one(question: dict) -> dict:
         response = {
             "answer": "", "plot_path": "", "sql_queries": [],
             "plot_code": "", "csv_path": "", "route": "error",
+            "chart_spec": {}, "plot_error": "",
         }
         error = str(e)
     elapsed = time.time() - started
@@ -89,6 +82,8 @@ def run_one(question: dict) -> dict:
         "csv_path": response.get("csv_path", ""),
         "plot_path": response.get("plot_path", ""),
         "plot_code": response.get("plot_code", ""),
+        "chart_spec": response.get("chart_spec", {}),
+        "plot_error": response.get("plot_error", ""),
         "elapsed_seconds": round(elapsed, 2),
         "run_error": error,
     }

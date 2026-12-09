@@ -22,6 +22,7 @@ replace "I tested it manually" with a reproducible, three-phase measurement:
 conda run -n ipl_stats python evaluation/run_eval.py --out evaluation/results/run.json
 
 # 2. Score it (execution accuracy + LLM-as-judge faithfulness)
+# Start the installed Ollama service first; its qwen2.5:7b-instruct model is required.
 conda run -n ipl_stats python evaluation/score_eval.py evaluation/results/run.json --out evaluation/results/scored.json
 
 # 3. Get the aggregate report
@@ -33,6 +34,9 @@ interrupted, repeat the first command with `--resume` and the same `--out`
 path; completed question IDs are skipped. `score_eval.py` also checkpoints
 each score and accepts `--resume` with its original `--out` path. Run the local regression checks with
 `python -m evaluation.test_regressions`.
+If Ollama was temporarily unavailable, start it and rerun scoring with
+`--resume --retry-judge-errors` to fill only failed judge calls without
+re-executing SQL.
 
 Each step writes a JSON file consumed by the next, so any step can be
 re-run independently — e.g. re-score an old run after fixing the judge
@@ -59,13 +63,14 @@ prompt, without re-running the (slow, LLM-call-heavy) agent.
 | `judge.py` | The LLM-as-judge module. Uses a FIXED local model (`qwen2.5:7b-instruct` via Ollama) — deliberately not the same multi-provider router the agent uses, so judging is reproducible and free of rate limits. Run `judge.py --smoke-test` to sanity-check it against 3 hand-written cases. |
 | `metrics.py` | Phase 3 — aggregates a scored file into headline metrics, per-category/difficulty breakdowns, and a markdown report. |
 | `CALIBRATION.md` | **Read this before trusting any number this harness produces.** Documents every miscalibration found (in the scorer AND the judge) against real agent output, how they were fixed, what's still a known limitation, and real production bugs this harness surfaced along the way. |
-| `results/` | Output directory for run/scored/metrics files (gitignored — these are point-in-time artifacts, not part of the harness itself). |
+| `results/` | Raw run/scored/metrics JSON is gitignored; selected Markdown reports are committed as point-in-time evidence. |
 
 ## Why three separate phases instead of one script
 
-Running the agent is slow and burns real LLM API quota (each question is
-several tool-calling round trips). Scoring and aggregating are fast and free
-(BigQuery + a local model). Splitting them means you can:
+Running the agent is slow and uses real LLM API quota (each question is
+several tool-calling round trips). Scoring re-queries BigQuery and runs a
+local model, so it may consume cloud query quota and compute time. Splitting
+the phases means you can:
 - Re-score a run after fixing a bug in the scorer, without re-running the agent.
 - Re-run `metrics.py` on an old scored file to regenerate the report in a new format.
 - Diff two scored files from different days to track regressions over time.

@@ -158,9 +158,23 @@ def validate_sql(sql: str) -> str | None:
     Returns error message if SQL is unsafe, None if OK.
     Blocks write/DDL operations and queries to unauthorized tables.
     """
+    query = sql.strip()
+    if not re.match(r"^(SELECT|WITH)\b", query, re.IGNORECASE):
+        return "BLOCKED: Only SELECT queries are allowed."
+    if ";" in query.rstrip(";").rstrip():
+        return "BLOCKED: Multiple SQL statements are not allowed."
+
     # Block write / DDL operations
     if FORBIDDEN_SQL_RE.search(sql):
         return "BLOCKED: Only SELECT queries are allowed. Write operations are forbidden."
+
+    # totals.runs is the complete innings score, including extras. Counting
+    # total_extras again silently inflates team totals.
+    if re.search(r"\.totals`", sql, re.IGNORECASE) and re.search(
+        r"\b(?:\w+\.)?(?:runs\s*\+\s*(?:\w+\.)?total_extras|total_extras\s*\+\s*(?:\w+\.)?runs)\b",
+        sql, re.IGNORECASE,
+    ):
+        return "BLOCKED: totals.runs already includes extras; use runs alone for team totals."
 
     # Ensure only allowed tables are referenced
     table_refs = re.findall(r"`[^`]*\.([^`]+)`", sql)

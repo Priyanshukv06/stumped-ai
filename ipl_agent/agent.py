@@ -3,7 +3,6 @@ import uuid
 import json
 import re
 import urllib.parse
-from datetime import datetime, timezone, timedelta
 from bs4 import BeautifulSoup
 import requests
 from ddgs import DDGS
@@ -17,6 +16,7 @@ from langchain_core.tools import tool
 from langchain_core.messages import SystemMessage, HumanMessage, AIMessage
 from ipl_agent.llm.langchain_wrapper import RoutedChatModel
 from ipl_agent.guardrails import sanitize_input, is_cricket_related, validate_sql
+from ipl_agent.charts import save_chart
 from langgraph.prebuilt import create_react_agent
 from langgraph.graph import StateGraph, START, END
 from langgraph.graph.message import add_messages
@@ -76,9 +76,13 @@ class BQArgs(BaseModel):
     sql_query: str = Field(description="The BigQuery standard SQL query string to execute.")
 
 def _ensure_query_limit(sql_query: str) -> str:
-    """Add the default row cap before a trailing semicolon, if needed."""
+    """Enforce a 1,000-row outer limit before a trailing semicolon."""
     query = sql_query.strip().rstrip(";").rstrip()
-    if not re.search(r"\bLIMIT\s+\d+\b", query, re.IGNORECASE):
+    outer_limit = re.search(r"\bLIMIT\s+(\d+)\b(?:\s+OFFSET\s+\d+)?\s*$", query, re.IGNORECASE)
+    if outer_limit:
+        if int(outer_limit.group(1)) > 1000:
+            query = query[:outer_limit.start(1)] + "1000" + query[outer_limit.end(1):]
+    else:
         query += " LIMIT 1000"
     return query
 
@@ -114,95 +118,6 @@ def execute_bq_query(sql_query: str) -> str:
 
 PLOT_OUTPUT_DIR = os.path.join(os.path.dirname(__file__), '..', 'plots')
 os.makedirs(PLOT_OUTPUT_DIR, exist_ok=True)
-
-@tool
-def execute_plot_code(code: str) -> str:
-    """Executes Python plotting code in a sandboxed environment to generate an interactive Plotly chart saved as an HTML file."""
-    print("\n[Tool: execute_plot_code] Running Plotly code (sandboxed)...\n")
-    
-    import io, sys, webbrowser
-    import builtins as _builtins_module
-    import plotly
-    import plotly.express as px
-    import plotly.graph_objects as go
-    
-    # Determine output path
-    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    output_path = os.path.abspath(os.path.join(PLOT_OUTPUT_DIR, f"plot_{timestamp}.html"))
-    
-    # ── Sandbox: restrict imports to safe data/plotting libraries only ──
-    ALLOWED_IMPORTS = frozenset({
-        "pandas", "plotly", "json", "datetime", "math", "re",
-        "collections", "itertools", "functools", "textwrap", "numpy",
-    })
-    
-    _real_import = _builtins_module.__import__
-    
-    def _safe_import(name, *args, **kwargs):
-        root_module = name.split(".")[0]
-        if root_module not in ALLOWED_IMPORTS:
-            raise ImportError(
-                f"Import of '{name}' is blocked in sandboxed execution. "
-                f"Allowed: {', '.join(sorted(ALLOWED_IMPORTS))}"
-            )
-        return _real_import(name, *args, **kwargs)
-    
-    # Build restricted builtins: copy all standard builtins, then:
-    #   - Replace __import__ with safe version (blocks os, subprocess, etc.)
-    #   - Remove exec/eval/compile (prevents code injection)
-    safe_builtins = dict(vars(_builtins_module))
-    safe_builtins["__import__"] = _safe_import
-    for blocked in ("exec", "eval", "compile"):
-        safe_builtins.pop(blocked, None)
-    
-    # Pre-inject safe libraries so the LLM code can use them directly
-    safe_globals = {
-        "__builtins__": safe_builtins,
-        "pd": pd,
-        "px": px,
-        "go": go,
-        "plotly": plotly,
-        "__OUTPUT_PATH__": output_path,
-    }
-    
-    # Capture stdout
-    old_stdout = sys.stdout
-    sys.stdout = captured = io.StringIO()
-    
-    try:
-        exec(code, safe_globals)
-        console_output = captured.getvalue()
-    except ImportError as e:
-        sys.stdout = old_stdout
-        return f"BLOCKED: {str(e)}"
-    except Exception as e:
-        sys.stdout = old_stdout
-        return f"ERROR executing plot code: {str(e)[:2000]}"
-    finally:
-        sys.stdout = old_stdout
-    
-    # Check if the file was created
-    if os.path.exists(output_path):
-        print(f"[Plot saved to: {output_path}]")
-        try:
-            webbrowser.open(f"file:///{output_path}")
-            print("[Chart opened in browser!]")
-        except Exception:
-            pass
-        return f"SUCCESS! Interactive chart saved to: {output_path} and opened in the browser."
-    else:
-        # Fallback: check if HTML was printed to stdout
-        if "<html" in console_output.lower() or "<div" in console_output.lower():
-            with open(output_path, "w", encoding="utf-8") as f:
-                f.write(console_output)
-            print(f"[Plot saved from stdout to: {output_path}]")
-            try:
-                webbrowser.open(f"file:///{output_path}")
-            except Exception:
-                pass
-            return f"SUCCESS! Interactive chart saved to: {output_path} and opened in the browser."
-        
-        return f"Code executed but no chart was generated. Console output:\n{console_output[:2000]}"
 
 @tool
 def search_cricinfo(query: str, search_type: str = "") -> str:
@@ -325,31 +240,20 @@ CRITICAL RULES AND CONSTRAINTS:
 8. TEAM FILTERING: When asked for a specific team's stats (e.g. "most runs for Mumbai Indians"), ensure you filter by `batting_team = 'Mumbai Indians'` in the scorecard, rather than just pulling all batters from matches where the team played.
 9. IMPORTANT NIM LIMITATION: You MUST ONLY output ONE tool call at a time. Do NOT attempt to call 'get_schema_info' and 'execute_bq_query' simultaneously in a single response. Wait for the result of the first tool before calling the next.
 10. Use the 'execute_bq_query' tool to run your SQL. Provide a concise text summary of the results. DO NOT output markdown tables of the raw data in your final answer; the raw CSV data will be rendered automatically by the UI.
-11. NEVER generate plotting code (matplotlib, plotly, etc). Your job is ONLY to query data and present results as text/tables. Plotting is handled by a separate agent.
+11. NEVER generate plotting code (matplotlib, plotly, etc). Your job is ONLY to query data and present results as text. A deterministic chart renderer handles visualization.
 12. SEASON FORMATS: Some seasons are stored with split years in the database. 2008 is '2007/08', 2010 is '2009/10', and 2020 is '2020/21'. If querying for these years, you MUST use the exact string (e.g., `season = '2020/21'`) or use a `LIKE` clause (e.g., `season LIKE '%2020%'`).
 13. WICKET COUNTING: For bowling stats (Purple Cap, most wickets, best bowler, etc.), ALWAYS use the `bowling_scorecard` table (SUM the `wickets` column), NOT the `wickets` table. The `wickets` table logs ALL dismissal events including run outs, retired hurt, retired out, and obstructing the field — these are NOT bowler wickets and will inflate counts. The `bowling_scorecard.wickets` column contains only the bowler's actual wickets per innings.
 14. NUMBER FIDELITY (NON-NEGOTIABLE): When writing your final text summary, you MUST copy every number, name, and value EXACTLY as it appears in the 'execute_bq_query' tool result. NEVER retype, round, re-derive, or recall a number from memory — read it directly from the tool's JSON output and transcribe it character-for-character (except for reasonable, clearly-labeled rounding of decimals, e.g. presenting 134.862915 as "134.86"). If you are unsure of a value, re-read the tool result before answering; do not guess.
 15. TIES: If a query result contains multiple rows tied for the same top value (e.g. two bowlers both took 6 wickets in an innings), report ALL of the tied rows, not just the first one — do not silently pick one winner when the data shows a tie.
 16. OVER NUMBERING: The `deliveries.over` column is zero-indexed. The first over is stored as 0, so a user asking for overs 16 through 20 means `over BETWEEN 15 AND 19` (inclusive). Apply this conversion to all human-readable over numbers.
-17. ANSWER SCOPE: For a singular superlative question ("who scored the most", "which team had the lowest", etc.), return ONLY the highest/lowest ranked row(s), including every tie. Use a maximum-value subquery or DENSE_RANK, not `LIMIT 10`. Return top N rows only when the user explicitly asks for top N.
+17. ANSWER SCOPE: For a singular superlative question ("who scored the most", "which batter has the best strike rate", "which team had the lowest", etc.), return ONLY the highest/lowest ranked row(s), including every tie. Use a maximum-value subquery or DENSE_RANK = 1. Never return a top-five or top-ten list when the question asks for one leader. When the user requests "top N", return exactly N rows using ORDER BY the measure, a stable tie-breaker, and LIMIT N; DENSE_RANK <= N may return more than N rows.
 18. SQL BOOLEAN PRECEDENCE: Parenthesize every group of OR conditions before combining it with AND filters. For example, `bowler = 'X' AND (team1 = 'Y' OR team2 = 'Y')`.
 19. TEAM TOTALS: `totals.runs` already includes extras. For team runs, sum `runs` alone; NEVER add `total_extras` again.
 20. PLAYER APPEARANCES: For "matches played", use the `players` roster table and `COUNT(DISTINCT match_id)` by `player_name`. Batting scorecards and deliveries omit appearances where a player did not bat.
-21. COMPLETED INNINGS: Exclude super-over innings (`inning > 2`) from ordinary IPL team-total records. For the lowest completed innings score, use all-out innings (`wickets = 10`) rather than an innings stopped early.{AGENT_GUARDRAIL}"""
-)
-
-plot_agent = create_react_agent(
-    llm,
-    tools=[execute_plot_code],
-    prompt=f"""You are an expert Data Visualization Scientist. You write flawless Python code to generate interactive Plotly charts.
-
-CRITICAL RULES:
-1. DATA INGESTION: Read the provided instructions carefully. If a CSV file path is provided, you MUST use `pd.read_csv(r'<path>')` to load the exact data to prevent hallucinations. If no CSV is provided, hardcode the data.
-2. CHART ARCHITECTURE: Use Plotly (`import plotly.express as px` or `import plotly.graph_objects as go`) to create a beautiful, interactive chart.
-3. SAVE THE CHART: You MUST save the chart using `fig.write_html(__OUTPUT_PATH__, include_plotlyjs='cdn')`. The variable `__OUTPUT_PATH__` is pre-injected and already available — do NOT define it yourself.
-4. AESTHETICS: Apply `template='plotly_dark'`, set a clear title, add axis labels, and use a nice color scheme.
-5. TOOL INVOCATION (ABSOLUTE MUST): You MUST call the `execute_plot_code` tool with your python code. 
-6. NO JSON: NEVER output JSON configurations (like Chart.js). Your ONLY job is to write Python code and pass it to the `execute_plot_code` tool. Do not generate text blocks. Call the tool immediately.{AGENT_GUARDRAIL}"""
+21. COMPLETED INNINGS: Exclude super-over innings (`inning > 2`) from ordinary IPL team-total records. For the lowest completed innings score, filter `wickets = 10` before taking MIN(runs); a low score from an innings stopped early is not a completed total.
+22. OPPONENT FILTER: A bowler's opponent is the batting side, not a fixed mapping from inning number to matches.team1/team2. Derive it as the match team other than `bowling_scorecard.bowling_team`, or join to a batting-side table on match_id and inning.
+23. SEASON SCOPE: Phrases such as "in their title-winning 2022 season" identify a team and season; include all that team's matches in the season. Do not add `matches.winner = team` unless the user explicitly asks for matches that team won.
+24. RECORD FIGURES: When asked for the best bowling figure or another record performance, return the actual performer and figure columns for EVERY tied record (for bowling: bowler, wickets, runs_conceded, and match context when useful). A `COUNT(*)` of tied rows does not answer who achieved the record or what the figure was.{AGENT_GUARDRAIL}"""
 )
 
 trivia_agent = create_react_agent(
@@ -380,6 +284,8 @@ class GraphState(TypedDict):
     query_data: str
     sql_queries: list
     plot_code: str
+    chart_spec: dict
+    plot_error: str
 
 def get_last_user_message(messages) -> str:
     for msg in reversed(messages):
@@ -428,10 +334,41 @@ def decide_initial_route(state: GraphState) -> Literal["data_node", "trivia_node
         return "data_node"
     return "trivia_node"
 
+
+def _sql_scope_issue(question: str, sql: str) -> str:
+    """Catch common valid-but-wrong SQL shapes before presenting an answer."""
+    q = question.lower()
+    if re.search(r"title[- ]winning.*season", q) and re.search(r"\b(?:\w+\.)?winner\s*=", sql, re.I):
+        return "The title-winning season includes every match that team played, not just its wins."
+    if "figure" in q and re.search(r"^\s*SELECT\s+COUNT\s*\(", sql, re.I):
+        return "A record figure needs the performer and numerical figure, not a count of tied rows."
+    requested_top = re.search(r"\b(?:top|bottom)\s+\d+\b", q)
+    singular = re.search(r"\b(?:who|which|what)\b.*\b(?:best|most|highest|lowest)\b", q)
+    outer_limit = re.search(r"\bLIMIT\s+(\d+)\s*;?\s*$", sql, re.I)
+    if singular and not requested_top and outer_limit and int(outer_limit.group(1)) > 1:
+        return "The question asks for the single leading result (include exact ties), not a top-N list."
+    return ""
+
 def data_node(state: GraphState):
     print("\n[Data Agent] Starting execution...")
     try:
         res = data_agent.invoke({"messages": state["messages"]}, {"recursion_limit": 30})
+        question = get_last_user_message(state["messages"])
+        attempted_sql = [call["args"].get("sql_query", "")
+                         for message in res.get("messages", []) if isinstance(message, AIMessage)
+                         for call in (message.tool_calls or []) if call.get("name") == "execute_bq_query"]
+        issue = _sql_scope_issue(question, attempted_sql[-1]) if attempted_sql else ""
+        if issue:
+            print(f"[SQL Scope Check] Requesting one correction: {issue}")
+            try:
+                res = data_agent.invoke(
+                    {"messages": res["messages"] + [HumanMessage(content=(
+                        f"Re-check the original user question: {question}\n"
+                        f"Your last SQL has this issue: {issue}\n"
+                        "Run corrected SQL and answer only from its result."
+                    ))]}, {"recursion_limit": 30})
+            except Exception:
+                logging.exception("SQL scope correction failed; retaining initial answer")
         
         # Extract SQL queries and CSV path from intermediate steps
         sql_queries = []
@@ -453,7 +390,11 @@ def data_node(state: GraphState):
         answer = (final_msg.content or "")[:5000]
         return {"messages": final_msg, "final_answer": answer, "sql_queries": sql_queries, "query_data": csv_path}
     except Exception as e:
-        error_msg = AIMessage(content=f"Data Agent Error: {str(e)}")
+        logging.exception("Data agent failed")
+        message = ("The model providers are busy right now. Please try this question again shortly."
+                   if "Every provider tried failed" in str(e)
+                   else "I couldn't complete that data query. Please try again shortly.")
+        error_msg = AIMessage(content=message)
         return {"messages": error_msg, "final_answer": error_msg.content, "sql_queries": [], "query_data": ""}
 
 def trivia_node(state: GraphState):
@@ -463,7 +404,8 @@ def trivia_node(state: GraphState):
         final_msg = res["messages"][-1]
         return {"messages": final_msg, "final_answer": final_msg.content}
     except Exception as e:
-        error_msg = AIMessage(content=f"Trivia Agent Error: {str(e)}")
+        logging.exception("Trivia agent failed")
+        error_msg = AIMessage(content="I couldn't complete that cricket search. Please try again shortly.")
         return {"messages": error_msg, "final_answer": error_msg.content}
 
 def check_plot_needed(state: GraphState):
@@ -495,49 +437,16 @@ def decide_plot_route(state: GraphState) -> Literal["plot_node", END]:
     return END
 
 def plot_node(state: GraphState):
-    print("\n[Plot Agent] Starting execution...")
-    
-    # Check if we have a CSV path from the Data Agent
+    """Create a Plotly chart from the SQL result without executing LLM code."""
     csv_path = state.get("query_data", "")
-    if csv_path:
-        # Use raw string for Windows paths
-        csv_instruction = f"A CSV file containing the exact data has been generated at `{csv_path}`. You MUST use `pd.read_csv(r'{csv_path}')` to load the data. Do NOT hardcode the data."
-    else:
-        csv_instruction = "No CSV file available. Read the data from the previous messages and hardcode the data points into a pandas DataFrame."
-        
-    # Get the SQL query that generated the data to provide schema context
-    sql_queries = state.get("sql_queries", [])
-    sql_context = f"\n\nThe data in this CSV was generated using the following SQL query:\n```sql\n{sql_queries[-1]}\n```\nUse this to understand the schema and what the columns mean." if sql_queries else ""
-    
-    user_query_text = get_last_user_message(state['messages'])
-    
-    # Context Trimming: Only pass the original query and the data agent's final answer
-    user_query = HumanMessage(content=f"{csv_instruction}{sql_context}\n\nGoal: You must generate a chart that perfectly answers the user's original query: '{user_query_text}'")
-    data_answer = AIMessage(content=state.get("final_answer", ""))
-    
+    question = get_last_user_message(state["messages"])
     try:
-        res = plot_agent.invoke({"messages": [user_query, data_answer]}, {"recursion_limit": 10})
-        
-        # Extract Plot code from intermediate steps
-        plot_code = ""
-        for msg in res.get("messages", []):
-            if isinstance(msg, AIMessage) and hasattr(msg, "tool_calls") and msg.tool_calls:
-                for tool_call in msg.tool_calls:
-                    if tool_call["name"] == "execute_plot_code":
-                        code = tool_call["args"].get("code", "")
-                        if code: plot_code = code
-                        
-        final_msg = res["messages"][-1]
-        
-        # Determine plot path
-        import glob
-        list_of_files = glob.glob(os.path.join(PLOT_OUTPUT_DIR, '*.html'))
-        latest_plot = max(list_of_files, key=os.path.getctime) if list_of_files else ""
-        
-        return {"messages": final_msg, "plot_path": latest_plot, "plot_code": plot_code}
-    except Exception as e:
-        error_msg = AIMessage(content=f"Plot Agent Error: {str(e)}")
-        return {"messages": error_msg, "plot_path": "", "plot_code": ""}
+        path, spec = save_chart(csv_path, question, PLOT_OUTPUT_DIR)
+        return {"plot_path": path, "chart_spec": spec}
+    except Exception as exc:
+        # Keep the verified data answer even when a chart cannot be built.
+        print(f"[Chart Warning] {exc}")
+        return {"plot_path": "", "chart_spec": {}, "plot_error": str(exc)[:300]}
 
 # Compile the StateGraph
 workflow = StateGraph(GraphState)
@@ -569,7 +478,8 @@ ipl_graph = workflow.compile()
 # ==========================================
 _BLOCKED_RESPONSE = {
     "answer": "", "plot_path": "", "messages_update": None,
-    "sql_queries": [], "plot_code": "", "csv_path": "", "route": "blocked"
+    "sql_queries": [], "plot_code": "", "chart_spec": {},
+    "plot_error": "", "csv_path": "", "route": "blocked"
 }
 
 def _llm_topic_check(query: str) -> bool:
@@ -599,7 +509,7 @@ def run_agent(user_input: str, history: list) -> dict:
         if not _llm_topic_check(cleaned):
             return {
                 **_BLOCKED_RESPONSE,
-                "answer": "\U0001f3cf I'm Stumped AI \u2014 I only answer questions about IPL cricket!\nTry asking about player stats, match results, team comparisons, or cricket records."
+                "answer": "\U0001f3cf I'm Stumped AI — I answer cricket questions, including IPL stats and general cricket rules."
             }
     
     # Append the new message to history for this run
@@ -624,9 +534,11 @@ def run_agent(user_input: str, history: list) -> dict:
         return {
             "answer": answer,
             "plot_path": final_state.get("plot_path", ""),
-            "messages_update": final_state["messages"][-1] if final_state.get("messages") else None,
+            "messages_update": AIMessage(content=answer) if answer else None,
             "sql_queries": final_state.get("sql_queries", []),
-            "plot_code": final_state.get("plot_code", ""),
+            "plot_code": "",
+            "chart_spec": final_state.get("chart_spec", {}),
+            "plot_error": final_state.get("plot_error", ""),
             "csv_path": final_state.get("query_data", ""),
             "route": route
         }
@@ -637,6 +549,8 @@ def run_agent(user_input: str, history: list) -> dict:
             "messages_update": None,
             "sql_queries": [],
             "plot_code": "",
+            "chart_spec": {},
+            "plot_error": "",
             "csv_path": "",
             "route": "error"
         }

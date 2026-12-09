@@ -39,6 +39,7 @@ Usage:
 import argparse
 import json
 import os
+import re
 import sys
 
 from dotenv import load_dotenv
@@ -109,7 +110,7 @@ def _row_value_set(row: dict, exclude_keys: frozenset = frozenset()) -> frozense
     )
 
 
-def _row_contains(actual_row: dict, reference_row: dict, question: str = "") -> bool:
+def _row_contains(actual_row: dict, reference_row: dict, question: str = "", sql: str = "") -> bool:
     """True if the reference row and actual row "agree" despite possibly
     selecting a different set of columns. Calibration against real agent
     output (evaluation/CALIBRATION.md) surfaced patterns that all need to
@@ -130,32 +131,68 @@ def _row_contains(actual_row: dict, reference_row: dict, question: str = "") -> 
          Showed up on ~10/45 golden questions during calibration (any
          reference row with 3+ columns), so handled structurally here.
     Rule: every reference value must appear in the actual row's values,
-    UNLESS it's an internal identifier OR it already appears in the question
-    text (case-insensitive substring match)."""
-    ref_values = _row_value_set(reference_row, exclude_keys=IDENTIFIER_KEYS)
+    UNLESS it's an internal identifier, already appears in the question, or
+    is a numeric column explicitly fixed to that value by the SQL filter."""
     act_values = _row_value_set(actual_row)
     question_lower = question.lower()
 
-    for ref_value in ref_values:
+    for ref_key, raw_value in reference_row.items():
+        if ref_key.strip().lower() in IDENTIFIER_KEYS:
+            continue
+        ref_value = _normalize_value(raw_value)
         if ref_value in act_values:
             continue
         if isinstance(ref_value, str) and ref_value in question_lower:
             continue
+        if isinstance(ref_value, (int, float)) and re.search(
+            rf"\b(?:\w+\.)?{re.escape(ref_key)}\s*=\s*{re.escape(str(raw_value))}\b",
+            sql, re.IGNORECASE,
+        ):
+            continue  # SQL explicitly fixes this omitted output column.
         return False
     return True
 
 
-def result_sets_match(reference: list, actual: list, question: str = "") -> tuple[bool, str]:
+def _wide_long_match(reference: list, actual: list) -> bool:
+    """Accept a two-column category/value result equivalent to one wide row."""
+    if len(reference) != 1 or len(actual) < 2:
+        return False
+    expected = reference[0]
+    if not all(isinstance(value, (int, float)) and not isinstance(value, bool)
+               for value in expected.values()):
+        return False
+    remaining = dict(expected)
+    for row in actual:
+        categories = [value for value in row.values() if isinstance(value, str)]
+        measures = [value for value in row.values()
+                    if isinstance(value, (int, float)) and not isinstance(value, bool)]
+        if len(categories) != 1 or len(measures) != 1:
+            return False
+        label_tokens = set(re.findall(r"[a-z0-9]+", categories[0].lower()))
+        matches = [key for key in remaining
+                   if label_tokens and label_tokens.issubset(
+                       set(re.findall(r"[a-z0-9]+", key.lower())))]
+        if len(matches) != 1 or _normalize_value(measures[0]) != _normalize_value(remaining[matches[0]]):
+            return False
+        remaining.pop(matches[0])
+    return not remaining
+
+
+def result_sets_match(reference: list, actual: list, question: str = "", sql: str = "") -> tuple[bool, str]:
     """Compares two result sets (list of row-dicts): each reference row must be
     matched by SOME actual row via _row_contains (see its docstring for the
     exact matching rule and the real-world patterns it was calibrated against).
-    Row order is ignored. Returns (matched, reason)."""
+    Row order is ignored. A one-row wide aggregate also matches equivalent
+    category/value rows when the labels and numeric values align uniquely.
+    Returns (matched, reason)."""
     if reference is None:
         return False, "no reference result available"
     if actual is None:
         return False, "no actual result available"
 
     if len(reference) != len(actual):
+        if _wide_long_match(reference, actual):
+            return True, "match (equivalent category/value rows and wide aggregate)"
         # Different row COUNTS is still a hard mismatch — e.g. "top 5" returning 3
         # rows, or a single-row aggregate returning multiple rows, is a real error
         # regardless of how lenient we are about extra columns.
@@ -168,7 +205,7 @@ def result_sets_match(reference: list, actual: list, question: str = "") -> tupl
     unmatched_reference = []
     for ref_row in reference:
         match_idx = next(
-            (i for i, act_row in enumerate(unmatched_actual) if _row_contains(act_row, ref_row, question)),
+            (i for i, act_row in enumerate(unmatched_actual) if _row_contains(act_row, ref_row, question, sql)),
             None,
         )
         if match_idx is not None:
@@ -257,7 +294,7 @@ def score_run(run_results: list, golden_by_id: dict, client: bigquery.Client) ->
         else:
             entry["sql_valid"] = True
             entry["sql_error"] = None
-            matched, reason = result_sets_match(golden.get("reference_result"), actual_result, record["question"])
+            matched, reason = result_sets_match(golden.get("reference_result"), actual_result, record["question"], last_sql)
             entry["sql_correct"] = matched
             entry["match_reason"] = reason
             entry["actual_result_preview"] = actual_result[:5]
@@ -282,7 +319,11 @@ def main():
     parser.add_argument("run_file", type=str, help="Path to the run_eval.py output JSON file.")
     parser.add_argument("--out", type=str, default=None, help="Output path for scored results. Defaults to <run_file> with 'scored_' prefix.")
     parser.add_argument("--resume", action="store_true", help="Resume an existing scored --out file, skipping completed question IDs.")
+    parser.add_argument("--retry-judge-errors", action="store_true",
+                        help="With --resume, retry only failed local judge calls without rerunning BigQuery.")
     args = parser.parse_args()
+    if args.retry_judge_errors and not args.resume:
+        parser.error("--retry-judge-errors requires --resume")
 
     with open(args.run_file, encoding="utf-8") as f:
         run_results = json.load(f)
@@ -307,7 +348,22 @@ def main():
     else:
         scored = []
     completed = {entry["id"] for entry in scored}
-    client = bigquery.Client(project=PROJECT_ID)
+    if args.retry_judge_errors and completed != {record["id"] for record in run_results}:
+        parser.error("--retry-judge-errors requires a fully scored output file")
+    client = None if args.retry_judge_errors else bigquery.Client(project=PROJECT_ID)
+
+    if args.retry_judge_errors:
+        for entry in scored:
+            if not entry.get("is_sql_question") or not (entry.get("judge") or {}).get("judge_error"):
+                continue
+            golden = golden_by_id[entry["id"]]
+            entry["judge"] = judge_answer(question=entry["question"],
+                                           reference_result=golden.get("reference_result"),
+                                           answer=entry.get("answer", ""))
+            temp_path = out_path + ".tmp"
+            with open(temp_path, "w", encoding="utf-8") as f:
+                json.dump(scored, f, indent=2, ensure_ascii=False)
+            os.replace(temp_path, out_path)
 
     print(f"Scoring {len(run_results)} results from {args.run_file}...\n")
     for record in run_results:

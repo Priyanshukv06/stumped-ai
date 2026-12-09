@@ -41,6 +41,10 @@ def _avg(values: list[float]) -> float | None:
     return round(sum(values) / len(values), 2)
 
 
+def _display_pct(value: float | None) -> str:
+    return "N/A" if value is None else f"{value}%"
+
+
 def compute_metrics(scored: list[dict]) -> dict:
     total = len(scored)
     sql_questions = [e for e in scored if e.get("is_sql_question")]
@@ -125,6 +129,7 @@ def compute_metrics(scored: list[dict]) -> dict:
             "sql_valid_but_wrong_result": sql_wrong_failures,
             "no_sql_generated_for_data_question": no_sql_failures,
             "expected_plot_missing": [e["id"] for e in plot_questions if not e.get("plot_path")],
+            "chart_errors": [e["id"] for e in scored if e.get("plot_error")],
             "judge_flagged_hallucination": hallucination_flags,
             "run_errors": run_errors,
         },
@@ -150,11 +155,11 @@ def format_markdown_report(metrics: dict, source_file: str) -> str:
         "",
         "| Metric | Value |",
         "|---|---|",
-        f"| Routing accuracy | {h['routing_accuracy_pct']}% |",
-        f"| SQL generation rate | {h['sql_generation_rate_pct']}% |",
-        f"| SQL validity rate (executes without error) | {h['sql_validity_rate_pct']}% |",
-        f"| **SQL execution accuracy (Spider/BIRD-style)** | **{h['sql_execution_accuracy_pct']}%** |",
-        f"| Expected plots generated | {h['plot_generation_rate_pct']}% ({s['plot_expected_questions']} expected) |",
+        f"| Routing accuracy | {_display_pct(h['routing_accuracy_pct'])} |",
+        f"| SQL generation rate | {_display_pct(h['sql_generation_rate_pct'])} |",
+        f"| SQL validity rate (executes without error) | {_display_pct(h['sql_validity_rate_pct'])} |",
+        f"| **SQL execution accuracy (Spider/BIRD-style)** | **{_display_pct(h['sql_execution_accuracy_pct'])}** |",
+        f"| Expected plots generated | {_display_pct(h['plot_generation_rate_pct'])} ({s['plot_expected_questions']} expected) |",
         "",
         "## LLM-as-judge (prose faithfulness) — see CALIBRATION.md before over-trusting these",
         "",
@@ -170,8 +175,8 @@ def format_markdown_report(metrics: dict, source_file: str) -> str:
     ]
     for name, stats in metrics["breakdown_by_category"].items():
         lines.append(
-            f"| {name} | {stats['count']} | {stats['route_accuracy_pct']}% | "
-            f"{stats['sql_execution_accuracy_pct']}% | {stats['avg_faithfulness']} |"
+            f"| {name} | {stats['count']} | {_display_pct(stats['route_accuracy_pct'])} | "
+            f"{_display_pct(stats['sql_execution_accuracy_pct'])} | {stats['avg_faithfulness'] if stats['avg_faithfulness'] is not None else 'N/A'} |"
         )
 
     lines += [
@@ -183,8 +188,8 @@ def format_markdown_report(metrics: dict, source_file: str) -> str:
     ]
     for name, stats in metrics["breakdown_by_difficulty"].items():
         lines.append(
-            f"| {name} | {stats['count']} | {stats['route_accuracy_pct']}% | "
-            f"{stats['sql_execution_accuracy_pct']}% | {stats['avg_faithfulness']} |"
+            f"| {name} | {stats['count']} | {_display_pct(stats['route_accuracy_pct'])} | "
+            f"{_display_pct(stats['sql_execution_accuracy_pct'])} | {stats['avg_faithfulness'] if stats['avg_faithfulness'] is not None else 'N/A'} |"
         )
 
     f = metrics["failures"]
@@ -197,6 +202,7 @@ def format_markdown_report(metrics: dict, source_file: str) -> str:
         f"- SQL valid but wrong result: {', '.join(f['sql_valid_but_wrong_result']) or 'none'}",
         f"- No SQL generated for a DATA question: {', '.join(f['no_sql_generated_for_data_question']) or 'none'}",
         f"- Expected plot missing: {', '.join(f['expected_plot_missing']) or 'none'}",
+        f"- Chart renderer errors: {', '.join(f['chart_errors']) or 'none'}",
         f"- Judge flagged possible hallucination: {', '.join(f['judge_flagged_hallucination']) or 'none'}",
         f"- Run-time errors: {', '.join(f['run_errors']) or 'none'}",
         "",

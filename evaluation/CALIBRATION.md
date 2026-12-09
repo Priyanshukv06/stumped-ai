@@ -359,3 +359,51 @@ ball-count discrepancy was not present: both the answer and golden row say
 67 balls. The judge also objected to extra contextual columns. Treat that
 flag as a judge false positive for this run, while retaining the raw judge
 verdict in the report.
+
+## December 10 independent run and chart update
+
+A fresh 50-question pass on December 10, before the latest provider and SQL
+prompt fixes, routed 50/50 questions correctly and rendered 9/9 expected
+charts. It produced SQL for 39/45 data questions and matched the reference
+result for 35/45. The local judge averaged 4.36/5 faithfulness on the 39
+SQL-producing answers. This result is recorded in `results/report_single_2026-12-10.md`.
+
+Six no-SQL cases exposed a cross-provider tool-history bug: Groq tool calls
+have no Gemini thought signature, so Gemini rejected that conversation with
+HTTP 400 after Groq hit a rate limit. The router now adds Google's documented
+transfer-history marker only to unsigned calls when retrying on Gemini. A
+live mixed-provider API probe succeeded, and all six cases produced correct
+SQL in the focused rerun.
+
+Four further queries had genuine result errors: Q022 returned six rows for a
+top-five request because `DENSE_RANK <= 5` retained a tie; Q023 inferred a
+bowler's opponent from inning number; Q036 included an unfinished two-run
+innings in a lowest completed-total search; Q050 filtered to matches the
+title-winning team won instead of the full title-winning season. The data
+agent's rules now specify the intended scope and filters. A focused live
+rerun scored all 11 previously failed or ambiguous questions correct; see
+`results/report_regressions_2026-12-10.md`. This targeted result is separate
+from the independent 50-question baseline.
+
+Q032 was a scorer false negative, not a data error. The agent returned two
+category/value rows (35 batting-first wins and 36 batting-second wins), while
+the reference had one row with two columns. The result comparator now accepts
+that specific *shape equivalence* only when category names map uniquely to
+the reference column names and numeric values agree; swapping the values
+still fails. Q032 was rescored with the revised comparator in the saved
+single-pass report.
+
+The second independent 50-question pass after the provider fix produced SQL
+for all 45 data questions, valid SQL for all 45, and 41/45 reference matches
+(91.1%) after the Q036 scorer correction. Routing stayed 50/50 and charts
+9/9. The local judge averaged 4.53/5 faithfulness across 45 answers. Four
+valid SQL results were wrong: Q010 returned five rows for one leader; Q024
+counted tied figures; Q035 double-counted extras; Q050 filtered a whole
+season to wins. See `results/report_final_single_2026-12-10.md`.
+
+A narrow SQL scope check now requests one correction for a singular leader
+returned as a top-N list, a figure returned as a count, or a title-winning
+season filtered to wins. The SQL guardrail rejects adding `total_extras` to
+`totals.runs`. The four affected questions passed a focused live rerun; see
+`results/report_final_fixes_2026-12-10.md`. These targeted corrections have
+not yet been measured in a third independent 50-question pass.

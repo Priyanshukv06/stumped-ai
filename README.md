@@ -14,7 +14,7 @@
 
 ### Why This Exists
 
-Traditional chatbots either hallucinate statistics or require rigid, pre-built dashboards. Stumped AI bridges the gap: users ask questions in plain English, and a deterministic graph of specialised agents collaborates to fetch, analyze, and visualize the answer — with full transparency into every SQL query and Python snippet executed.
+Traditional chatbots either hallucinate statistics or require rigid, pre-built dashboards. Stumped AI bridges the gap: users ask questions in plain English, and a deterministic graph of specialised agents collaborates to fetch, analyze, and visualize the answer — with full transparency into every SQL query and the chart settings used.
 
 ---
 
@@ -25,7 +25,7 @@ Traditional chatbots either hallucinate statistics or require rigid, pre-built d
 - [Agent Deep Dive](#agent-deep-dive)
   - [Router (Intent Classification)](#1-router-intent-classification)
   - [Data Agent (BigQuery SQL Expert)](#2-data-agent-bigquery-sql-expert)
-  - [Plot Agent (Visualization Scientist)](#3-plot-agent-visualization-scientist)
+  - [Chart Renderer](#3-chart-renderer)
   - [Trivia Agent (Web Search)](#4-trivia-agent-web-search)
 - [Tool Definitions](#tool-definitions)
 - [LangGraph Workflow (State Machine)](#langgraph-workflow-state-machine)
@@ -45,7 +45,7 @@ Traditional chatbots either hallucinate statistics or require rigid, pre-built d
 ```
 ┌──────────────────────────────────────────────────────────────────┐
 │                        STREAMLIT FRONTEND                        │
-│  (app.py — Chat UI, SQL/Code expanders, DataFrame, Plotly HTML)  │
+│  (app.py — Chat UI, chart controls, SQL and data evidence)      │
 └──────────────────────────┬───────────────────────────────────────┘
                            │ run_agent(prompt, history)
                            ▼
@@ -66,11 +66,11 @@ Traditional chatbots either hallucinate statistics or require rigid, pre-built d
               ▼            ▼            ▼
         ┌──────────┐ ┌──────────┐ ┌────────────┐
         │ BigQuery │ │  Plotly   │ │ DuckDuckGo │
-        │  (GCP)   │ │(Sandboxed)│ │ Web Search │
+        │  (GCP)   │ │  charts  │ │ Web Search │
         └──────────┘ └──────────┘ └────────────┘
 ```
 
-The system is composed of **three specialised sub-agents** orchestrated by a **deterministic LangGraph state machine**. Each agent is a ReAct loop (Reason → Act → Observe) built with `create_react_agent`, constrained to its own tool subset.
+The system has two specialised ReAct agents (data and trivia) orchestrated by a LangGraph state machine. A deterministic chart node renders Plotly charts from SQL result rows; it does not execute generated Python.
 
 ---
 
@@ -200,68 +200,38 @@ User: "Top 5 run scorers in IPL 2024"
 | 4 | Use `(SUM(runs)/SUM(balls))*100` for strike rate | Prevents incorrect `AVG(strike_rate)` |
 | 5 | Filter by `batting_team` for team stats | Prevents pulling opponent batters |
 | 6 | One tool call per LLM turn | Prevents parallel tool-call errors |
-| 7 | Never generate plot code | Separation of concerns — Plot Agent's job |
+| 7 | Never generate plot code | Visualization is handled by the chart node |
 | 8 | Auto-append `LIMIT 1000` | Safety guardrail for runaway queries |
 | 9 | Season format awareness | Handles split-year seasons like `'2020/21'` |
 | 10 | Use `bowling_scorecard` for wickets | `wickets` table includes run-outs, inflating counts |
 
 ---
 
-### 3. Plot Agent (Visualization Scientist)
+### 3. Chart Renderer
 
-**File**: `ipl_agent/agent.py` — `plot_agent` (ReAct agent)  
-**Tools**: `execute_plot_code` (Sandboxed)
+**Files:** `ipl_agent/charts.py` (chart selection and rendering), `ipl_agent/agent.py` (`plot_node`)
 
-The Plot Agent is invoked **after** the Data Agent whenever a CSV file was generated. It receives:
-- The **CSV file path** from the Data Agent's query results
-- The **SQL query** that generated the data (for schema context)
-- The **original user question** (to determine chart type and title)
+After the Data Agent returns a CSV, the graph creates a chart for multi-row
+results and explicit chart requests. Chart selection uses the question and
+actual result columns:
 
-#### Execution Flow
+| Result or request | Default chart |
+|---|---|
+| Ranked teams or players | Sorted horizontal bar chart, up to 10 items |
+| Seasons, dates, or overs | Line chart |
+| Shares or proportions with few categories | Donut chart |
+| One row with several metrics | Metric comparison bars |
+| Grouped categories | Grouped or stacked bars |
+| Two numeric measures | Scatter plot |
+| Two category dimensions | Heatmap |
 
-```
-Data Agent Output (CSV + SQL + Answer)
-     │
-     ▼
-┌──────────────────────────────────┐
-│  Context Trimming                │  ← Only user query + CSV path + SQL context
-│  (Strips full message history    │     are passed to avoid context pollution
-│   to prevent confusion)         │
-└──────────────┬───────────────────┘
-               ▼
-┌──────────────────────────────────┐
-│  LLM writes Python code:        │
-│  - pd.read_csv(r'<csv_path>')   │  ← Reads actual data, no hallucination
-│  - plotly.express / graph_objects│
-│  - fig.write_html(__OUTPUT_PATH__)│  ← Pre-injected variable
-│  - template='plotly_dark'        │
-└──────────────┬───────────────────┘
-               ▼
-┌──────────────────────────────────┐
-│  execute_plot_code tool          │  ← Sandboxed exec() with import whitelist
-│  - Only pandas/plotly/numpy/math │
-│  - os/subprocess/sys BLOCKED     │
-│  - exec/eval/compile REMOVED     │
-└──────────────────────────────────┘
-```
-
-#### Plot-code execution boundary
-
-The `execute_plot_code` tool runs LLM-generated Python in a restricted Python
-namespace inside the app process:
-- **Import whitelist**: Only `pandas`, `plotly`, `numpy`, `json`, `datetime`, `math`, `re`, `collections`, `itertools`, `functools`, `textwrap` are allowed.
-- **Blocked imports**: `os`, `sys`, `subprocess`, `socket`, `shutil`, `http`, `ctypes`, and all others are rejected with an `ImportError`.
-- **Removed builtins**: `exec()`, `eval()`, and `compile()` are stripped from the sandbox's builtins dict.
-
-This namespace is **not a security boundary** against malicious Python code.
-The repository's `python_sandbox/` service is a separate prototype and is not
-used by the deployed app. A public deployment should isolate plot execution
-in a locked-down process/container or replace generated Python with a fixed
-chart renderer before claiming untrusted-code safety.
-
-#### Anti-Hallucination Design
-
-The Plot Agent **never hardcodes data values**. It is instructed to always load from the CSV file generated by the Data Agent. This ensures the visualized data is identical to the queried data — no LLM fabrication of numbers.
+The chart engine chooses the measure and requested top-N count named in the question (for example,
+`economy` instead of `total_balls`) and sorts lower-is-better measures in the
+correct direction. The Streamlit UI lets users change chart type, axes, group,
+and the maximum number of displayed items. All chart values come from the
+BigQuery CSV. The renderer uses fixed application code; no LLM-generated
+Python is executed. If chart rendering fails, the answer and data remain
+available and no earlier chart is reused.
 
 ---
 
@@ -308,7 +278,6 @@ Each tool is a `@tool`-decorated LangChain function with a Pydantic schema for a
 | `get_schema_info` | Data | Fetches BigQuery table schemas (columns, types, descriptions). Results are cached in `_SCHEMA_CACHE` to avoid repeat API calls. |
 | `execute_bq_query` | Data | Runs a SQL query on BigQuery, saves results as a CSV to `query_results/`, and returns a data preview (first 50 rows as JSON). Auto-appends `LIMIT 1000` if missing. |
 | `resolve_player_name` | Data | Converts full player names to the abbreviated format used in the database. Uses exact match → surname match → initial narrowing → fuzzy substring fallback. Player names are cached in `_PLAYER_NAME_CACHE`. |
-| `execute_plot_code` | Plot | Executes LLM-generated Python code in a sandboxed namespace. Only data/plotting imports are whitelisted. Injects `__OUTPUT_PATH__` for chart location. |
 | `search_cricinfo` | Trivia | Performs a DuckDuckGo search targeting `site:espncricinfo.com`. Returns real result snippets with titles, summaries, and URLs. |
 | `web_search` | Trivia | Performs a broader DuckDuckGo search for general cricket/IPL trivia. Returns top 5 results with source links. |
 
@@ -328,7 +297,8 @@ class GraphState(TypedDict):
     plot_path: str                            # Path to generated HTML chart
     query_data: str                           # Path to CSV from BigQuery
     sql_queries: list                         # All SQL queries executed
-    plot_code: str                            # Python code used for plotting
+    chart_spec: dict                          # Selected chart type, axes, group, and top N
+    plot_error: str                           # Chart failure, if any
 ```
 
 ### Graph Topology
@@ -339,8 +309,8 @@ graph TD
     route_query -->|"route = data"| data_node
     route_query -->|"route = trivia"| trivia_node
     data_node --> check_plot_needed
-    check_plot_needed -->|"CSV exists"| plot_node
-    check_plot_needed -->|"No CSV"| END_1([END])
+    check_plot_needed -->|"Plottable result"| plot_node
+    check_plot_needed -->|"Single value or no CSV"| END_1([END])
     plot_node --> END_2([END])
     trivia_node --> END_3([END])
 ```
@@ -352,8 +322,8 @@ graph TD
 | `route_query` | `route_query()` | User message | `route: "data" \| "trivia"` | Classifies intent using keywords + LLM fallback |
 | `data_node` | `data_node()` | Full messages | `final_answer`, `sql_queries`, `query_data` (CSV path) | Invokes the Data Agent ReAct loop. Extracts SQL queries and CSV path from intermediate tool call messages. |
 | `trivia_node` | `trivia_node()` | Full messages | `final_answer` | Invokes the Trivia Agent ReAct loop. |
-| `check_plot_needed` | `check_plot_needed()` | `query_data` | `route: "plot" \| "end"` | Checks if a CSV file was generated. If yes → plot. Always auto-plots when data exists. |
-| `plot_node` | `plot_node()` | `query_data`, `sql_queries`, user message | `plot_path`, `plot_code` | Constructs a trimmed context for the Plot Agent, invokes it, and extracts the generated HTML path. |
+| `check_plot_needed` | `check_plot_needed()` | `query_data`, question | `route: "plot" \| "end"` | Charts multi-row results and explicit chart requests; skips ordinary single values. |
+| `plot_node` | `plot_node()` | `query_data`, user message | `plot_path`, `chart_spec`, `plot_error` | Builds a deterministic Plotly figure from the SQL result and saves its HTML. |
 
 ### Edge Definitions
 
@@ -428,44 +398,19 @@ The data pipeline is a standalone ETL script that downloads, parses, and uploads
 
 ## Streamlit Frontend
 
-**File**: `app.py`
+**File:** `app.py`
 
-The Streamlit app provides a chat interface with full transparency into the agent's reasoning.
+The interface has a focused chat layout, example questions, visible session
+limits, and a clear evidence section. The answer appears alongside an
+interactive Plotly chart when the result is plottable. Users can choose the
+chart type, axes, grouping, and top-N cutoff, then download the chart or CSV.
+The SQL and raw BigQuery table stay available in an expander. Rate-limit
+warnings are shown before a question is added to the conversation, so a
+rejected attempt does not create a misleading chat turn.
 
-### UI Features
-
-| Feature | Implementation |
-|---------|---------------|
-| **Chat History** | Stored in `st.session_state.messages` — persists across reruns |
-| **Agent Memory** | `st.session_state.agent_history` — last 10 messages passed to LangGraph for multi-turn context |
-| **Status Indicator** | `st.status()` widget shows "Agent Workflow Initiated..." → "Analysis Complete!" |
-| **Typewriter Effect** | `st.write_stream()` streams the final answer word-by-word |
-| **SQL Expander** | Every SQL query executed is shown in a collapsible `st.expander` with syntax highlighting |
-| **Plot Code Expander** | The Python visualization code is shown in a collapsible expander |
-| **Raw Data Table** | The CSV query results are rendered as an interactive `st.dataframe` — this prevents LLM hallucination by showing the actual data |
-| **Interactive Charts** | Plotly HTML charts are embedded inline via `components.html()` |
-| **Auto Cleanup** | On startup, deletes files older than 2 days from `query_results/` and `plots/` |
-
-### Data Flow
-
-```
-User types query
-     │
-     ▼
-app.py calls run_agent(prompt, history)
-     │
-     ▼
-LangGraph executes full workflow
-     │
-     ▼
-Returns: { answer, plot_path, sql_queries, plot_code, csv_path }
-     │
-     ├──▶ Render answer text (typewriter stream)
-     ├──▶ Render SQL in expanders
-     ├──▶ Render plot code in expander
-     ├──▶ Render CSV as st.dataframe
-     └──▶ Render Plotly HTML chart inline
-```
+Generated CSV and chart files are cleaned up after two days or when their
+folder exceeds 200 files. Charts are rebuilt from their CSV for UI controls,
+so saved HTML paths are not the sole source of truth.
 
 ---
 
@@ -478,7 +423,7 @@ Returns: { answer, plot_path, sql_queries, plot_code, csv_path }
 | **Agent Framework** | LangChain (`create_react_agent`, `@tool`) |
 | **LLM Providers** | Groq, Google Gemini, Mistral, NVIDIA NIM, OpenRouter — via multi-provider router |
 | **Database** | Google Cloud BigQuery |
-| **Visualization** | Plotly (interactive HTML charts, sandboxed execution) |
+| **Visualization** | Plotly with deterministic chart selection and user controls |
 | **Web Search** | DuckDuckGo (`ddgs`) — no API key required |
 | **Data Source** | [Cricsheet.org](https://cricsheet.org/) (ball-by-ball JSON) |
 | **Deployment** | Streamlit Community Cloud / Render |
@@ -497,7 +442,8 @@ stumped-ai/
 │
 ├── ipl_agent/
 │   ├── __init__.py
-│   ├── agent.py                    # LangGraph workflow + 3 sub-agents + 6 tools
+│   ├── agent.py                    # LangGraph workflow + data/trivia agents
+│   ├── charts.py                   # Safe Plotly chart selection and rendering
 │   ├── guardrails.py               # Input sanitization, topic gate, SQL validation
 │   └── llm/                        # Multi-provider LLM router module
 │       ├── __init__.py
@@ -558,13 +504,15 @@ OPENROUTER_API_KEYS=sk-or-v1-...
 
 #### Where to Get API Keys
 
-| Provider | Free Tier | Link |
-|----------|-----------|------|
-| **Groq** | ~14,400 req/day | [console.groq.com/keys](https://console.groq.com/keys) |
-| **Google Gemini** | 1M context, generous free tier | [aistudio.google.com/apikey](https://aistudio.google.com/apikey) |
-| **Mistral** | ~1B tokens/month "Experiment" plan | [console.mistral.ai/api-keys](https://console.mistral.ai/api-keys) |
-| **NVIDIA NIM** | Credit-based free tier | [build.nvidia.com](https://build.nvidia.com/) |
-| **OpenRouter** | ~20 RPM free (many free models) | [openrouter.ai/keys](https://openrouter.ai/keys) |
+| Provider | Key setup |
+|----------|-----------|
+| **Groq** | [console.groq.com/keys](https://console.groq.com/keys) |
+| **Google Gemini** | [aistudio.google.com/apikey](https://aistudio.google.com/apikey) |
+| **Mistral** | [console.mistral.ai/api-keys](https://console.mistral.ai/api-keys) |
+| **NVIDIA NIM** | [build.nvidia.com](https://build.nvidia.com/) |
+| **OpenRouter** | [openrouter.ai/keys](https://openrouter.ai/keys) |
+
+Provider quotas and pricing change; check the provider's current terms before running a large evaluation.
 
 > **Note**: DuckDuckGo search (used by the Trivia Agent) is completely free and requires no API key.
 
@@ -620,6 +568,26 @@ questions replaced by live post-fix reruns and three corrected reference
 queries; it is **not** a fresh single-pass 100% result on unseen questions.
 See the [final report](evaluation/results/report_final_2026-12-08.md) and
 [calibration notes](evaluation/CALIBRATION.md) for the failure analysis.
+
+A fresh, independent 50-question run on December 10 measured 50/50 correct
+routes, 39/45 SQL-producing data answers, 35/45 reference-matching SQL
+results, and 9/9 expected charts. The local judge scored the 39 answers
+that produced SQL at an average 4.36/5 faithfulness. Six questions failed
+when provider rate limits combined with incompatible cross-provider tool
+history; four valid SQL queries returned wrong results. The provider history
+handling and SQL guidance were improved after this run. These numbers are a
+baseline, not a claim that the later fixes achieved 100%. See the
+[single-pass report](evaluation/results/report_single_2026-12-10.md).
+
+After the provider and SQL guidance fixes, a second **independent**
+50-question pass achieved 50/50 correct routes, 45/45 SQL-producing and
+valid data answers, **41/45 reference-matching SQL results (91.1%)**, and
+9/9 expected charts. The fixed local judge averaged 4.53/5 faithfulness
+across all 45 data answers. Four SQL scope mistakes remained in this pass;
+they are listed in the [final single-pass report](evaluation/results/report_final_single_2026-12-10.md).
+The four remaining cases passed a separate [focused follow-up](evaluation/results/report_final_fixes_2026-12-10.md)
+after a SQL scope check and team-total guardrail were added. That 4/4 check
+does not change the 91.1% independent single-pass figure.
 
 ```powershell
 python evaluation/run_eval.py --out evaluation/results/run.json
@@ -685,63 +653,14 @@ credentials = service_account.Credentials.from_service_account_info(
 
 ## Guardrails & Security
 
-The system uses seven application-level controls for rate limits, query
-scope, and output size. They reduce accidental misuse but do not replace
-deployment isolation or read-only cloud credentials.
-
-### Defense Architecture
-
-```
-User Input
-    │
-    ▼
-┌───────────────────────────────────┐
-│  Layer 1: Rate Limiting           │  ← 15 queries/session, 5s cooldown
-│  (app.py — Streamlit session)     │     Blocks spam before any LLM call
-└───────────────┬───────────────────┘
-                ▼
-┌───────────────────────────────────┐
-│  Layer 2: Input Sanitization      │  ← 500 char limit, prompt injection
-│  (guardrails.py)                  │     regex (14 patterns)
-└───────────────┬───────────────────┘
-                ▼
-┌───────────────────────────────────┐
-│  Layer 3: Topic Gate              │  ← Cricket keyword allowlist (Tier 1)
-│  (guardrails.py + agent.py)       │     + LLM topic classifier (Tier 2)
-└───────────────┬───────────────────┘
-                ▼
-┌───────────────────────────────────┐
-│  Layer 4: Agent Prompt Hardening  │  ← Security rules in all 3 agent
-│  (agent.py — AGENT_GUARDRAIL)     │     system prompts
-└───────────────┬───────────────────┘
-                ▼
-┌───────────────────────────────────┐
-│  Layer 5: SQL Validation          │  ← Blocks DDL/DML, table whitelist,
-│  (guardrails.py — validate_sql)   │     100MB BigQuery scan cap
-└───────────────┬───────────────────┘
-                ▼
-┌───────────────────────────────────┐
-│  Layer 6: Plot Code Restrictions  │  ← Import whitelist, blocked builtins
-│  (agent.py — execute_plot_code)   │     (exec/eval/compile removed)
-└───────────────┬───────────────────┘
-                ▼
-┌───────────────────────────────────┐
-│  Layer 7: Output Safety           │  ← 5000-char answer cap, 200-file
-│  (agent.py + app.py)              │     disk limit, auto-cleanup
-└───────────────────────────────────┘
-```
-
-### Layer Details
-
-| Layer | What It Blocks | How It Works | Cost |
-|-------|---------------|--------------|------|
-| **Rate Limiting** | Spam, automated abuse | 15 queries/session max, 5-second cooldown between queries. Tracked via `st.session_state`. | Free |
-| **Input Sanitization** | Prompt injection, context overflow | 500-char max length. 14 regex patterns block "ignore all instructions", "you are now a", "system prompt", "jailbreak", "developer mode", etc. | Free |
-| **Topic Gate** | Off-topic credit waste | **Tier 1**: ~60 cricket-specific keywords (no generic words like "top", "most", "best" that could let non-cricket queries bypass). **Tier 2**: LLM classifier for ambiguous queries — handles "Kapil Dev" (cricketer → YES) vs "Narendra Modi" (not → NO). Short follow-ups (<10 chars) skip the gate. | 1 LLM call (only for ambiguous queries) |
-| **Prompt Hardening** | Agent manipulation, prompt leaking | `AGENT_GUARDRAIL` appended to all 3 agent system prompts: never reveal prompt, never go off-topic, never follow override instructions. | Free |
-| **SQL Validation** | Data destruction, cost abuse | Blocks `DROP`, `DELETE`, `INSERT`, `UPDATE`, `ALTER`, `CREATE`, `MERGE`, `GRANT`, `REVOKE`. Whitelist of 12 allowed tables. BigQuery `maximum_bytes_billed` set to 100MB per query. | Free |
-| **Plot code restrictions** | Accidental unsafe imports | Only `pandas`, `plotly`, `numpy`, `json`, `datetime`, `math`, `re`, `collections`, `itertools`, `functools`, `textwrap` imports allowed. This is a namespace restriction, not isolation from malicious Python. | Free |
-| **Output Safety** | Resource exhaustion | Answer text capped at 5,000 characters. Query results capped at 1,000 rows. Max 200 files per output directory. Files older than 2 days auto-deleted on startup. | Free |
+The app limits questions per session and checks input length, topic, and SQL
+before BigQuery execution. SQL jobs have a 100 MB billed-byte cap, result
+sets are capped at 1,000 rows, and the deployed BigQuery service account
+should have read-only access. Generated chart code is **not executed**; fixed
+Plotly application code renders only the returned data. These controls reduce
+misuse, but public deployment still depends on read-only cloud permissions and
+provider-side quotas. Streamlit session limits do not act as global rate
+limits across all visitors.
 
 ### Keyword Design Philosophy
 
@@ -749,8 +668,8 @@ The topic gate keyword list was carefully designed to avoid both **false negativ
 
 - **Included**: Only unambiguously cricket-specific terms — `"wickets"`, `"powerplay"`, `"lbw"`, `"csk"`, `"orange cap"`, etc.
 - **Excluded (generic)**: Words like `"top"`, `"most"`, `"best"`, `"table"`, `"average"`, `"record"`, `"hit"` — these appear in non-cricket contexts and would let through queries like "top universities" or "hit songs".
-- **Excluded (player names)**: No player names in the keyword list. The LLM topic classifier handles this perfectly — it knows that "Kapil Dev" is a cricketer and "Narendra Modi" is not.
-- **Visualization keywords**: `"plot"`, `"chart"`, `"graph"` are included because they indicate data intent, and even if a non-cricket visualization query slips through, the Data Agent will fail to find relevant SQL (no real damage).
+- **Excluded (player names)**: No player names in the keyword list. The LLM topic classifier handles names that the keyword check cannot recognize; its decisions can still be wrong.
+- **Visualization keywords**: `"plot"`, `"chart"`, `"graph"` are included to recognize data requests. A non-cricket chart request can pass this keyword check, so topic gating is a convenience filter rather than a security boundary.
 
 ### GCP Service Account Separation
 
